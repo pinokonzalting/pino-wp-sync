@@ -89,7 +89,7 @@ final class Pino_Monday_Sync_Sync {
 	 * Finds the user (spec 5.1) and works out everything that would change. Read-only.
 	 *
 	 * @param Pino_Monday_Sync_Request $request Validated request.
-	 * @return array|WP_Error Plan, or `wp_user_not_found` / `email_conflict`.
+	 * @return array|WP_Error Plan, or `wp_user_not_found` / `email_conflict` / `level_required`.
 	 */
 	private function plan( Pino_Monday_Sync_Request $request ): array|WP_Error {
 		$this->warnings = array();
@@ -114,16 +114,20 @@ final class Pino_Monday_Sync_Sync {
 	 * Plan for a member without a WP user: create everything.
 	 *
 	 * @param Pino_Monday_Sync_Request $request Validated request.
-	 * @return array
+	 * @return array|WP_Error Plan, or `level_required`.
 	 */
-	private function plan_new_user( Pino_Monday_Sync_Request $request ): array {
+	private function plan_new_user( Pino_Monday_Sync_Request $request ): array|WP_Error {
+		if ( null === $request->level ) {
+			return self::level_required();
+		}
+
 		return array(
 			'user'               => null,
 			'email_change'       => false,
 			'name_changes'       => array(),
 			'customer'           => null,
 			'membership'         => null,
-			'membership_changes' => $this->target_membership( $request ),
+			'membership_changes' => $this->target_membership( $request, null ),
 			'pin_note'           => true,
 			'had_access'         => false,
 			'is_new_user'        => true,
@@ -135,7 +139,7 @@ final class Pino_Monday_Sync_Sync {
 	 *
 	 * @param Pino_Monday_Sync_Request $request Validated request.
 	 * @param WP_User                  $user    The member's user.
-	 * @return array|WP_Error Plan, or `email_conflict`.
+	 * @return array|WP_Error Plan, or `email_conflict` / `level_required`.
 	 */
 	private function plan_existing_user( Pino_Monday_Sync_Request $request, WP_User $user ): array|WP_Error {
 		$email_change = 0 !== strcasecmp( $user->user_email, $request->email );
@@ -165,7 +169,10 @@ final class Pino_Monday_Sync_Sync {
 		$customer   = rcp_get_customer_by_user_id( $user->ID );
 		$customer   = $customer instanceof RCP_Customer ? $customer : null;
 		$membership = null === $customer ? null : $this->newest_membership( $customer );
-		$target     = $this->target_membership( $request );
+		if ( null === $membership && null === $request->level ) {
+			return self::level_required();
+		}
+		$target = $this->target_membership( $request, $membership );
 
 		return array(
 			'user'               => $user,
@@ -384,14 +391,17 @@ final class Pino_Monday_Sync_Sync {
 	}
 
 	/**
-	 * Target membership state (spec 5.4).
+	 * Target membership state (spec 5.4). Without `level`, the membership keeps its current level.
 	 *
-	 * @param Pino_Monday_Sync_Request $request Validated request.
+	 * @param Pino_Monday_Sync_Request $request    Validated request.
+	 * @param RCP_Membership|null      $membership Existing membership; never null when `level` is null (see `level_required`).
 	 * @return array Restrict membership columns.
 	 */
-	private function target_membership( Pino_Monday_Sync_Request $request ): array {
+	private function target_membership( Pino_Monday_Sync_Request $request, ?RCP_Membership $membership ): array {
 		return array(
-			'object_id'       => $this->config->level_id( $request->level ),
+			'object_id'       => null === $request->level
+				? (int) $membership->get_object_id()
+				: $this->config->level_id( $request->level ),
 			'status'          => 'active',
 			'expiration_date' => $request->expiration,
 		);
@@ -560,6 +570,15 @@ final class Pino_Monday_Sync_Sync {
 		global $wpdb;
 
 		return $wpdb->prefix . 'pino_monday_sync';
+	}
+
+	/**
+	 * Builds a `422 level_required`: no `level` for a member without a membership (spec 5.4). Nothing is written.
+	 *
+	 * @return WP_Error
+	 */
+	private static function level_required(): WP_Error {
+		return pino_monday_sync_error( 'level_required', 'Level is required for a member without a membership.', 422 );
 	}
 
 	/**

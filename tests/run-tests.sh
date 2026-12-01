@@ -18,15 +18,16 @@ SECRET=${PINO_MONDAY_SECRET:-lokalna-testna-tajna}
 RUN=$(date +%s)
 A="pino-test-$RUN-a@example.com"   # main member
 A2="pino-test-$RUN-a2@example.com" # main member's new e-mail (case 6)
-B="pino-test-$RUN-b@example.com"   # another user (case 7)
+B="pino-test-$RUN-b@example.com"   # another user (cases 7, 13c)
 C="pino-test-$RUN-c@example.com"   # dry run for a new member (case 11)
-D="pino-test-$RUN-d@example.com"   # rejected requests (cases 10, 13, 14)
-E="pino-test-$RUN-e@example.com"   # real login (case 17)
-F="pino-test-$RUN-f@example.com"   # concurrent calls (case 18)
+D="pino-test-$RUN-d@example.com"   # rejected requests (cases 10, 13, 15, 16)
+E="pino-test-$RUN-e@example.com"   # real login (case 19)
+F="pino-test-$RUN-f@example.com"   # concurrent calls (case 20)
 
 E1='2027-02-28 23:59:59'
 E2='2027-08-31 23:59:59'
 E3='2028-02-29 23:59:59'
+E4='2028-08-31 23:59:59'
 
 PASS=0
 FAIL=0
@@ -75,11 +76,13 @@ call() {
 }
 
 # member_body ITEM EMAIL LEVEL EXPIRATION PIN [WP_USER_ID] [EXTRA_JSON]
+# An empty LEVEL leaves the `level` key out of the body.
 member_body() {
-	local uid_part=''
+	local uid_part='' level_part=''
 	[ -n "${6:-}" ] && uid_part=",\"wp_user_id\":$6"
-	printf '{"monday_item_id":"%s"%s,"email":"%s","first_name":"Ana","last_name":"Test","level":"%s","expiration":"%s","pin":"%s"%s}' \
-		"$1" "$uid_part" "$2" "$3" "$4" "$5" "${7:-}"
+	[ -n "$3" ] && level_part=",\"level\":\"$3\""
+	printf '{"monday_item_id":"%s"%s,"email":"%s","first_name":"Ana","last_name":"Test"%s,"expiration":"%s","pin":"%s"%s}' \
+		"$1" "$uid_part" "$2" "$level_part" "$4" "$5" "${7:-}"
 }
 
 # py EXPR: evaluates a Python expression with r = $RESP, s = $S, t = $T (parsed JSON).
@@ -419,33 +422,97 @@ same_state "$S_BEFORE" "$S"
 no_mail "$M0" "$A2"
 case_end
 
+# --- 12. no level, existing member (renewal becomes Zakazana) ------------------------------------------
+
+case_begin "12  existing member, no level, later expiration -> updated, level unchanged, new expiration, no mail"
+M0=$(mail_ids)
+call "$(member_body 9007 "$A2" '' "$E4" 6789 "$UID_A")"
+status_is 200
+check "response: $(short "$RESP")" \
+	"r['action'] == 'updated' and r['changes'] == ['membership']
+	 and (r['wp_user_id'], r['customer_id'], r['membership_id']) == ($UID_A, $CID_A, $MID_A)"
+S=$(wp_helper state "$UID_A")
+check "membership: $(short "$S")" \
+	"int(only(s[0])['id']) == $MID_A and only(s[0])['object_id'] == '1' and only(s[0])['status'] == 'active'
+	 and only(s[0])['expiration_date'] == '$E4'"
+no_mail "$M0" "$A2"
+case_end
+
+# --- 13. no level, member without a membership ---------------------------------------------------------
+
+S_BEFORE=$(wp_helper state "$D")
+for spec in \
+	"13  new member (unknown e-mail, no wp_user_id), no level -> 422 level_required, nothing written, no mail|" \
+	"13  same call with dry_run: true -> 422 level_required, nothing written, no mail|,\"dry_run\":true" \
+	"13  same call with \"level\": null -> 422 level_required, nothing written, no mail|,\"level\":null"; do
+	IFS='|' read -r name extra <<<"$spec"
+	case_begin "$name"
+	M0=$(mail_ids)
+	call "$(member_body 9008 "$D" '' "$E1" 1234 '' "$extra")"
+	status_is 422
+	check "body: $(short "$RESP")" "r['code'] == 'level_required' and set(r) == {'code', 'message'}"
+	S=$(wp_helper state "$D")
+	check "user exists: $(short "$S")" "s[0]['user'] is None"
+	[ "$S" = "$S_BEFORE" ] || ERRS+=("state changed: before $(short "$S_BEFORE") after $(short "$S")")
+	no_mail "$M0" "$D"
+	case_end
+done
+
+case_begin "13b expired member, no level -> reactivated at the old level, no mail"
+S=$(wp_helper expire "$UID_A")
+check "helper did not expire: $(short "$S")" "only(s[0])['status'] == 'expired' and only(s[0])['object_id'] == '1'"
+M0=$(mail_ids)
+call "$(member_body 9009 "$A2" '' "$E4" 6789 "$UID_A")"
+status_is 200
+check "response: $(short "$RESP")" \
+	"r['action'] == 'reactivated' and r['changes'] == ['membership'] and r['membership_id'] == $MID_A"
+S=$(wp_helper state "$UID_A")
+check "membership: $(short "$S")" \
+	"int(only(s[0])['id']) == $MID_A and only(s[0])['object_id'] == '1' and only(s[0])['status'] == 'active'
+	 and only(s[0])['expiration_date'] == '$E4'"
+no_mail "$M0" "$A2"
+case_end
+
+case_begin "13c existing WP user without customer, no level -> 422 level_required, snapshot unchanged, no mail"
+S=$(wp_helper state "$BID")
+S_BEFORE=$S
+check "B is not a user without customer: $(short "$S")" "s[0]['user'] is not None and s[0]['customer'] is None"
+M0=$(mail_ids)
+call "$(member_body 9010 "$B" '' "$E1" 1234 "$BID")"
+status_is 422
+check "body: $(short "$RESP")" "r['code'] == 'level_required' and set(r) == {'code', 'message'}"
+S=$(wp_helper state "$BID")
+same_state "$S_BEFORE" "$S"
+no_mail "$M0" "$B"
+case_end
+
 # --- extras --------------------------------------------------------------------------------------------
 
-case_begin "12a signed invalid JSON -> 400 invalid_body"
+case_begin "14a signed invalid JSON -> 400 invalid_body"
 call '{"monday_item_id":"9012",'
 status_is 400
 check "body: $(short "$RESP")" "r == {'code': 'invalid_body', 'message': 'Request body must be a JSON object.'}"
 case_end
 
-case_begin "12b unsigned invalid JSON -> 401 missing_signature (signature is checked first)"
+case_begin "14b unsigned invalid JSON -> 401 missing_signature (signature is checked first)"
 call '{"monday_item_id":"9012",' noheaders
 status_is 401
 check "body: $(short "$RESP")" "r['code'] == 'missing_signature'"
 case_end
 
-case_begin "13  unknown wp_user_id -> 422 wp_user_not_found"
+case_begin "15  unknown wp_user_id -> 422 wp_user_not_found"
 call "$(member_body 9013 "$D" plus "$E1" 1234 999999999)"
 status_is 422
 check "body: $(short "$RESP")" "r['code'] == 'wp_user_not_found'"
 case_end
 
-case_begin "14  missing pin -> 400 invalid_field, field=pin"
+case_begin "16  missing pin -> 400 invalid_field, field=pin"
 call "{\"monday_item_id\":\"9014\",\"email\":\"$D\",\"level\":\"plus\",\"expiration\":\"$E1\"}"
 status_is 400
 check "body: $(short "$RESP")" "r['code'] == 'invalid_field' and r['field'] == 'pin'"
 case_end
 
-case_begin "15  new member whose e-mail is still another member's login -> created with fallback login"
+case_begin "17  new member whose e-mail is still another member's login -> created with fallback login"
 call "$(member_body 9015 "$A" plus "$E1" 2468)"
 status_is 200
 check "response: $(short "$RESP")" "r['action'] == 'created' and r['wp_user_id'] != $UID_A"
@@ -454,7 +521,7 @@ check "user: $(short "$S")" \
 	"s[0]['user']['user_login'] == '$A-2' and s[0]['user']['user_email'] == '$A' and s[0]['user']['ID'] == r['wp_user_id']"
 case_end
 
-case_begin "16  stored active but expiration passed -> reactivated, no mail"
+case_begin "18  stored active but expiration passed -> reactivated, no mail"
 S=$(wp_helper stale "$UID_A")
 check "helper did not set stale state: $(short "$S")" "only(s[0])['status'] == 'active' and only(s[0])['expiration_date'] < '$E1'"
 M0=$(mail_ids)
@@ -466,7 +533,7 @@ check "membership: $(short "$S")" "only(s[0])['status'] == 'active' and only(s[0
 no_mail "$M0" "$A2"
 case_end
 
-case_begin "17  a real login through wp-login.php sets last_login -> next call gives is_new_user=false"
+case_begin "19  a real login through wp-login.php sets last_login -> next call gives is_new_user=false"
 BODY17=$(member_body 9017 "$E" plus "$E1" 4321)
 call "$BODY17"
 check "first call: $(short "$RESP")" "r['action'] == 'created' and r['is_new_user'] is True"
@@ -486,7 +553,7 @@ status_is 200
 check "second call: $(short "$RESP")" "r['action'] == 'unchanged' and r['is_new_user'] is False"
 case_end
 
-case_begin "18  two identical new-member calls at the same time -> one user, one membership"
+case_begin "20  two identical new-member calls at the same time -> one user, one membership"
 BODY18=$(member_body 9018 "$F" plus "$E1" 3579)
 TMP=$(mktemp -d)
 for i in 1 2; do
@@ -510,7 +577,7 @@ S=$(wp_helper state "$F")
 check "state: $(short "$S")" "only(s[0]) is not None and s[0]['customer']['notes'].count('PIN: 3579') == 1"
 case_end
 
-case_begin "19  one log line per call, without e-mail, PIN, secret or signature"
+case_begin "21  one log line per call, without e-mail, PIN, secret or signature"
 T=$(wp_helper log-since "$LOG_START")
 check "expected $CALLS lines, got: $(short "$T")" "len(t) == $CALLS"
 check "line format: $(short "$T")" \
@@ -522,7 +589,7 @@ case_end
 # The last two cases run the route inside a wpcli process (rest_do_request), so the configuration or the
 # active plugins can differ for that one process without touching the site.
 
-case_begin "20  unknown and missing level constants -> 500 not_configured, log names them (never the secret)"
+case_begin "22  unknown and missing level constants -> 500 not_configured, log names them (never the secret)"
 N=$(jget "$(wp_helper log-count)" "d['count']")
 EXTRA="define('WP_DEBUG_LOG', true); define('WP_DEBUG_DISPLAY', false); define('WP_ENVIRONMENT_TYPE', 'local');"
 EXTRA+=" define('PINO_MONDAY_SECRET', '$SECRET'); define('PINO_LEVEL_STANDARD', 1); define('PINO_LEVEL_PLUS', 99);"
@@ -536,7 +603,7 @@ check "log: $(short "$T")" \
 	 and '$SECRET' not in t[0]"
 case_end
 
-case_begin "21  Restrict not active -> route not registered, one warning in the log"
+case_begin "23  Restrict not active -> route not registered, one warning in the log"
 N=$(jget "$(wp_helper log-count)" "d['count']")
 RESP=$(docker compose run --rm -T wpcli wp --skip-plugins=restrict-content eval-file - rest-call \
 	"$(member_body 9021 "$D" plus "$E1" 1234)" <tests/wp-helper.php 2>/dev/null | tail -n 1)

@@ -20,7 +20,7 @@ final class Pino_Monday_Sync_Request {
 	 * @param string      $email          Trimmed, lowercase, valid e-mail.
 	 * @param string|null $first_name     Trimmed first name, or null when not sent or empty.
 	 * @param string|null $last_name      Trimmed last name, or null when not sent or empty.
-	 * @param string      $level          One of the keys of Pino_Monday_Sync_Config::LEVEL_CONSTANTS.
+	 * @param string|null $level          One of the keys of Pino_Monday_Sync_Config::LEVEL_CONSTANTS, or null when not sent.
 	 * @param string      $expiration     `Y-m-d H:i:s`, site local time, later than now.
 	 * @param string      $pin            Four digits.
 	 * @param bool        $dry_run        Whether to skip all writes.
@@ -31,7 +31,7 @@ final class Pino_Monday_Sync_Request {
 		public readonly string $email,
 		public readonly ?string $first_name,
 		public readonly ?string $last_name,
-		public readonly string $level,
+		public readonly ?string $level,
 		public readonly string $expiration,
 		public readonly string $pin,
 		public readonly bool $dry_run
@@ -83,8 +83,9 @@ final class Pino_Monday_Sync_Request {
 			$names[ $field ] = '' === $value ? null : $value;
 		}
 
+		// Optional: a missing key or null means "keep the membership's level" (spec 4.2).
 		$level = $data['level'] ?? null;
-		if ( ! is_string( $level ) || '' === $level ) {
+		if ( null !== $level && ( ! is_string( $level ) || '' === $level ) ) {
 			return self::invalid_field( 'level' );
 		}
 
@@ -103,7 +104,7 @@ final class Pino_Monday_Sync_Request {
 			return self::invalid_field( 'dry_run' );
 		}
 
-		if ( ! array_key_exists( $level, Pino_Monday_Sync_Config::LEVEL_CONSTANTS ) ) {
+		if ( null !== $level && ! array_key_exists( $level, Pino_Monday_Sync_Config::LEVEL_CONSTANTS ) ) {
 			return pino_monday_sync_error( 'unknown_level', 'Unknown membership level.', 422 );
 		}
 

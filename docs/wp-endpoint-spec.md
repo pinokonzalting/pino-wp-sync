@@ -1,6 +1,6 @@
 # pino-monday-sync: specifikacija WordPress endpointa
 
-*18. 11. 2026., ažurirano 1. 12. 2026. Plugin `pino-monday-sync` 1.0.0 je napisan po ovom specu i prolazi sve lokalne testove. monday strana (modul `wp_sync` u monday-apps) specificira se zasebno.*
+*18. 11. 2026., ažurirano 1. 12. 2026. Plugin `pino-monday-sync` 1.1.0 (`level` neobavezan) je napisan po ovom specu i prolazi sve lokalne testove. monday strana (modul `wp_sync` u monday-apps) specificira se zasebno.*
 
 ## 1. Svrha
 
@@ -56,12 +56,14 @@ X-Pino-Signature: <hex HMAC-SHA256>
 | `email` | string | da | Trim, mala slova, `is_email()`. |
 | `first_name` | string | ne | |
 | `last_name` | string | ne | |
-| `level` | enum | da | `standard`, `plus`, `premium` |
+| `level` | enum ili izostavljeno | ne | `standard`, `plus`, `premium`. Bez `level` razina postojeće pretplate ostaje ista (sync kod Zakazane obnove). Ako član nema pretplatu, `level` je obavezan → `422 level_required`. |
 | `expiration` | string | da | `YYYY-MM-DD HH:MM:SS`, lokalno vrijeme weba, ispravan datum i vrijeme kasniji od sada. |
 | `pin` | string | da | 4 znamenke. |
 | `dry_run` | bool | ne | Default `false`. |
 
-`expiration` računa monday strana (Datum isteka minus jedan dan u 23:59:59, ili dan rezerve kod promjene razine). Plugin ga upisuje točno kako ga dobije, i kad je raniji od trenutnog.
+`expiration` računa monday strana (Datum isteka minus jedan dan u 23:59:59). Plugin ga upisuje točno kako ga dobije, i kad je raniji od trenutnog.
+
+monday šalje `level` samo kad item postane Aktivna. Kad obnova postane Zakazana, šalje samo novi `expiration`: pristup se odmah produži do kraja nove pretplate, a razina se promijeni tek kad zakazani item postane Aktivna.
 
 ## 5. Obrada
 
@@ -90,9 +92,9 @@ Bez `wp_user_id` član u pravilu još nema račun. Korak 2 je mreža za dva rubn
 
 ### 5.4 Pretplata
 
-Ciljno stanje: `object_id` = ID levela za `level`, `status` = `active`, `expiration_date` = `expiration`.
+Ciljno stanje: `object_id` = ID levela za `level` (bez `level`: trenutni `object_id` pretplate), `status` = `active`, `expiration_date` = `expiration`.
 
-- Nema pretplate → `rcp_add_membership` s ciljnim stanjem.
+- Nema pretplate → `rcp_add_membership` s ciljnim stanjem; bez `level` → `422 level_required`, ništa se ne upisuje (ni korisnik ni customer).
 - Jedna pretplata → `update()` samo polja koja se razlikuju od ciljnog stanja.
 - Više od jedne (ne bi se smjelo dogoditi kad je više pretplata isključeno) → uzmi najnoviju, u log upiši upozorenje.
 
@@ -148,7 +150,7 @@ Kod `email_conflict` tijelo ima i `conflicting_wp_user_id`, ID korisnika koji ve
 | 400 | `invalid_body`, `invalid_field` | update na itemu, bez ponavljanja |
 | 401 | `missing_signature`, `stale_timestamp`, `invalid_signature` | update na itemu, bez ponavljanja |
 | 409 | `email_conflict` | update na itemu, bez ponavljanja |
-| 422 | `unknown_level`, `wp_user_not_found`, `expiration_in_past` | update na itemu, bez ponavljanja |
+| 422 | `unknown_level`, `level_required`, `wp_user_not_found`, `expiration_in_past` | update na itemu, bez ponavljanja |
 | 500 | `not_configured`, `internal_error` | ponavljanje |
 
 Mrežne greške i ostali 5xx: ponavljanje.
@@ -221,3 +223,5 @@ Slučajevi za testiranje (prate checklistu F). `tests/run-tests.sh` pokriva ove 
 9. Krivi potpis, stari timestamp, nedostaju headeri → 401.
 10. `level: gold`, neispravan email, `expiration` u prošlosti → 400 / 422.
 11. `dry_run: true` za novog i za postojećeg člana → ispravan `action`, ništa nije upisano.
+12. Postojeći član, bez `level`, kasniji `expiration` → `updated`, razina ista, novi istek.
+13. Novi član bez `level` → `422 level_required`, ništa nije upisano (ni korisnik).
