@@ -1,6 +1,6 @@
 # pino-monday-sync: specifikacija WordPress endpointa
 
-*18. 11. 2026., ažurirano 1. 12. 2026. Plugin `pino-monday-sync` 1.1.0 (`level` neobavezan) je napisan po ovom specu i prolazi sve lokalne testove (38/38, 1. 12. 2026.). monday strana (modul `wp_sync` u monday-apps) specificira se zasebno.*
+*18. 11. 2026., ažurirano 1. 12. 2026. Plugin `pino-monday-sync` 1.2.0 (`display_name` = `first_name`) je napisan po ovom specu i prolazi sve lokalne testove (42/42, 1. 12. 2026.). monday strana (modul `wp_sync` u monday-apps) specificira se zasebno.*
 
 ## 1. Svrha
 
@@ -88,6 +88,7 @@ Bez `wp_user_id` član u pravilu još nema račun. Korak 2 je mreža za dva rubn
 - Novi korisnik: `rcp_add_customer` s `user_args`: `user_login` = email, `user_email` = email, `user_pass` = `wp_generate_password( 32 )`, `first_name`, `last_name`. WordPressov mail "novi korisnik" se ne šalje. `is_new_user` = true.
 - Postojeći korisnik bez customera: `rcp_add_customer( [ 'user_id' => ... ] )`.
 - Postojeći korisnik: ažuriraj `first_name` / `last_name` ako su poslani i razlikuju se.
+- `display_name` = `first_name` kad je `first_name` poslan (i kod novog i kod postojećeg korisnika), tako da se u wp-adminu i Restrictu vidi naziv organizacije umjesto emaila. monday šalje naziv organizacije kao `first_name`, bez `last_name`.
 - Utrka: ako kreiranje korisnika ne uspije jer email već postoji, još jednom potraži korisnika po emailu i nastavi kao s postojećim.
 
 ### 5.4 Pretplata
@@ -225,3 +226,4 @@ Slučajevi za testiranje (prate checklistu F). `tests/run-tests.sh` pokriva ove 
 11. `dry_run: true` za novog i za postojećeg člana → ispravan `action`, ništa nije upisano.
 12. Postojeći član, bez `level`, kasniji `expiration` → `updated`, razina ista, novi istek.
 13. Novi član bez `level` → `422 level_required`, ništa nije upisano (ni korisnik).
+14. Novi član s `first_name` → `display_name` = `first_name`; postojeći član s promijenjenim `first_name` → `updated`, `display_name` promijenjen.

@@ -165,6 +165,10 @@ final class Pino_Monday_Sync_Sync {
 				$name_changes[ $key ] = $value;
 			}
 		}
+		// Spec 5.3: a changed first name also becomes the display name. Nothing else touches display_name.
+		if ( isset( $name_changes['first_name'] ) ) {
+			$name_changes['display_name'] = $name_changes['first_name'];
+		}
 
 		$customer   = rcp_get_customer_by_user_id( $user->ID );
 		$customer   = $customer instanceof RCP_Customer ? $customer : null;
@@ -272,20 +276,24 @@ final class Pino_Monday_Sync_Sync {
 	/**
 	 * Creates the WP user (spec 5.3). WordPress sends no "new user" e-mail from wp_insert_user().
 	 *
+	 * With `first_name`, the display name is the first name; without it, WordPress picks its default.
+	 *
 	 * @param Pino_Monday_Sync_Request $request Validated request.
 	 * @return int|WP_Error New user ID, or the error from wp_insert_user().
 	 */
 	private function create_user( Pino_Monday_Sync_Request $request ): int|WP_Error {
-		// wp_insert_user() expects slashed data, like wp_create_user() passes it.
-		$userdata = wp_slash(
-			array(
-				'user_login' => $this->pick_login( $request->email ),
-				'user_email' => $request->email,
-				'first_name' => (string) $request->first_name,
-				'last_name'  => (string) $request->last_name,
-			)
+		$userdata = array(
+			'user_login' => $this->pick_login( $request->email ),
+			'user_email' => $request->email,
+			'first_name' => (string) $request->first_name,
+			'last_name'  => (string) $request->last_name,
 		);
+		if ( null !== $request->first_name ) {
+			$userdata['display_name'] = $request->first_name;
+		}
 
+		// wp_insert_user() expects slashed data, like wp_create_user() passes it.
+		$userdata              = wp_slash( $userdata );
 		$userdata['user_pass'] = wp_generate_password( 32 );
 
 		return wp_insert_user( $userdata );
