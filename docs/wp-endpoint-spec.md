@@ -1,6 +1,6 @@
 # pino-monday-sync: specifikacija WordPress endpointa
 
-*18. 11. 2026., ažurirano 1. 12. 2026. Plugin `pino-monday-sync` 1.1.0 (`level` neobavezan) je napisan po ovom specu i prolazi sve lokalne testove. monday strana (modul `wp_sync` u monday-apps) specificira se zasebno.*
+*18. 11. 2026., ažurirano 1. 12. 2026. Plugin `pino-monday-sync` 1.1.0 (`level` neobavezan) je napisan po ovom specu i prolazi sve lokalne testove (38/38, 1. 12. 2026.). monday strana (modul `wp_sync` u monday-apps) specificira se zasebno.*
 
 ## 1. Svrha
 
