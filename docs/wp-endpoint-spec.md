@@ -1,6 +1,6 @@
 # pino-monday-sync: specifikacija WordPress endpointa
 
-*18. 11. 2026., ažurirano 1. 12. 2026. Plugin `pino-monday-sync` 1.2.0 (`display_name` = `first_name`) je napisan po ovom specu i prolazi sve lokalne testove (42/42, 1. 12. 2026.). monday strana (modul `wp_sync` u monday-apps) specificira se zasebno.*
+*18. 11. 2026., ažurirano 4. 12. 2026. Plugin `pino-monday-sync` 1.3.0 (token umjesto HMAC-a, stranica s postavkama) je napisan i prolazi sve lokalne testove (46/46, 4. 12. 2026.). monday strana (modul `wp_sync` u monday-apps) specificira se zasebno.*
 
 ## 1. Svrha
 
@@ -19,32 +19,37 @@ Mali WordPress plugin koji dodaje jedan REST endpoint. monday modul `wp_sync` ga
   - Datumi isteka spremaju se i uspoređuju u lokalnom vremenu weba, na sekundu točno. Pristup prestaje u točno vrijeme isteka; prva provjera pristupa nakon toga označi pretplatu kao `expired` i pošalje Restrictove mailove o isteku; dnevni cron `rcp_expired_users_check` pokriva ostale.
   - Notes customera: `add_note()` dodaje redak s datumom i vremenom; notes se nikad ne prepisuju.
 
-## 3. Konfiguracija (`wp-config.php`)
+## 3. Konfiguracija
 
-| Konstanta | Primjer | Napomena |
-|---|---|---|
-| `PINO_MONDAY_SECRET` | nasumičnih 64 hex znakova | Dijeljena HMAC tajna. Ista vrijednost kao na monday strani. |
-| `PINO_LEVEL_STANDARD` | `1` | ID levela u Restrictu |
-| `PINO_LEVEL_PLUS` | `2` | |
-| `PINO_LEVEL_PREMIUM` | `3` | |
+Do `wp-config.php` na produkciji nemamo pristup, pa se postavke upisuju na **stranici s postavkama plugina** u wp-adminu (Settings → Pino monday sync, samo za `manage_options`, s nonceom). Konstante u `wp-config.php` imaju prednost; tada je to polje na stranici samo za čitanje i piše "postavljeno u wp-config".
 
-Lokalno su leveli 1, 2 i 3. Na produkciji se ID-jevi upisuju nakon što WP admin kreira tri levela (checklista B2). Ako neka konstanta nedostaje ili ID levela ne postoji, svaki poziv vraća `500 not_configured` i u log upisuje što nedostaje.
+| Postavka | Konstanta | Opcija (bez autoloada) | Napomena |
+|---|---|---|---|
+| Token | `PINO_MONDAY_TOKEN_HASH` | `pino_monday_sync_token_hash` | Sprema se samo **SHA-256 hash** tokena (hex). Na stranici se token upisuje u polje za lozinku; plugin odmah izračuna hash i sprema samo njega. Token se nikad ne prikazuje; stranica pokazuje samo je li postavljen i kad je zadnji put promijenjen. |
+| Standard | `PINO_LEVEL_STANDARD` | `pino_monday_sync_level_standard` | ID levela; na stranici padajući izbornik levela iz Restricta |
+| Plus | `PINO_LEVEL_PLUS` | `pino_monday_sync_level_plus` | |
+| Premium | `PINO_LEVEL_PREMIUM` | `pino_monday_sync_level_premium` | |
+
+- Token je nasumičan, najmanje 32 znaka (npr. `openssl rand -hex 32`). Isti token je na monday strani u `WP_SYNC_TOKEN`.
+- Kopija baze ne otkriva token, jer je u bazi samo hash.
+- Lokalno (Docker) postavke idu kao konstante u `WORDPRESS_CONFIG_EXTRA`; `PINO_MONDAY_TOKEN_HASH` je hash lokalnog testnog tokena.
+- Ako hash tokena ili neki level nedostaje, ili ID levela ne postoji, svaki poziv vraća `500 not_configured` i u log upisuje što nedostaje (nazive postavki, nikad vrijednosti).
 
 ## 4. Endpoint
 
 ```
 POST /wp-json/pino/v1/membership
 Content-Type: application/json
-X-Pino-Timestamp: <unix sekunde>
-X-Pino-Signature: <hex HMAC-SHA256>
+X-Pino-Token: <token>
 ```
 
 ### 4.1 Autentikacija
 
-- Potpis = hex malim slovima `HMAC-SHA256( "{timestamp}.{raw_body}", PINO_MONDAY_SECRET )`, gdje je `raw_body` točno tijelo zahtjeva (`$request->get_body()`), a ne ponovno kodirani JSON.
+- monday šalje token u headeru `X-Pino-Token`. Ne koristi se `Authorization`, jer ga neki hostinzi (Apache/FastCGI) ne prosljeđuju PHP-u.
+- Plugin izračuna `hash('sha256', $token)` i usporedi ga sa spremljenim hashom pomoću `hash_equals`.
 - Provjera ide u `permission_callback` rute (nikad `__return_true`).
-- Nedostaju headeri → `401 missing_signature`. `|sada - timestamp| > 300 s` → `401 stale_timestamp`. Potpis se ne podudara (usporedba s `hash_equals`) → `401 invalid_signature`.
-- Bez spremanja nonceova: prozor od 5 minuta i idempotentna obrada su dovoljni.
+- Nema headera ili je prazan → `401 missing_token`. Hash se ne podudara → `401 invalid_token`.
+- Promet ide samo preko HTTPS-a; integritet tijela i zaštitu od presretanja daje TLS. Potpis tijela i timestamp se više ne koriste.
 - Application passwords i WordPress prijava se ne koriste.
 
 ### 4.2 Tijelo zahtjeva
@@ -149,7 +154,7 @@ Kod `email_conflict` tijelo ima i `conflicting_wp_user_id`, ID korisnika koji ve
 | Status | `code` | monday strana |
 |---|---|---|
 | 400 | `invalid_body`, `invalid_field` | update na itemu, bez ponavljanja |
-| 401 | `missing_signature`, `stale_timestamp`, `invalid_signature` | update na itemu, bez ponavljanja |
+| 401 | `missing_token`, `invalid_token` | update na itemu, bez ponavljanja |
 | 409 | `email_conflict` | update na itemu, bez ponavljanja |
 | 422 | `unknown_level`, `level_required`, `wp_user_not_found`, `expiration_in_past` | update na itemu, bez ponavljanja |
 | 500 | `not_configured`, `internal_error` | ponavljanje |
@@ -159,11 +164,11 @@ Mrežne greške i ostali 5xx: ponavljanje.
 ## 7. Log
 
 - `error_log` redovi s prefiksom `[pino-monday-sync]`, jedan po pozivu: `monday_item_id`, `action` ili `code` greške, `wp_user_id`.
-- U log nikad ne idu tajna, potpis, PIN ni email.
+- U log nikad ne idu token, njegov hash, PIN ni email.
 
 ## 8. Izvan opsega
 
-- Nema admin ekrana ni stranice s postavkama; konfiguracija je u `wp-config.php`.
+- Jedini admin ekran je stranica s postavkama iz 3 (token i leveli); nema drugih ekrana, izvještaja ni popisa.
 - Plugin ne šalje mailove i ne bavi se lozinkama. Novi članovi postavljaju lozinku preko standardne stranice za zaboravljenu lozinku, na koju vodi link iz maila iz mondaya. (Otvoreno: Vanja želi samo jedan mail; WP admin je pitan za ideje. Ako pozdravni mail prijeđe na WordPress, to je kasnija izmjena.)
 - Nema endpointa za deaktivaciju: Restrict sam prekida pristup u trenutku `expiration`.
 - Nema više pretplata po korisniku.
@@ -175,8 +180,9 @@ Mrežne greške i ostali 5xx: ponavljanje.
 pino-monday-sync/
 ├── pino-monday-sync.php                    header, provjera da je Restrict aktivan, registracija rute
 └── includes/
-    ├── class-pino-monday-sync-config.php   konstante iz wp-config → provjerena konfiguracija
-    ├── class-pino-monday-sync-auth.php     provjera potpisa i timestampa
+    ├── class-pino-monday-sync-config.php   konstante iz wp-config ili opcije → provjerena konfiguracija
+    ├── class-pino-monday-sync-auth.php     provjera tokena (hash, hash_equals)
+    ├── class-pino-monday-sync-settings.php stranica s postavkama (token, leveli)
     ├── class-pino-monday-sync-request.php  čitanje i validacija tijela zahtjeva
     ├── class-pino-monday-sync-sync.php     plan (samo čitanje) i primjena: korisnik, customer, pretplata, note, dry run
     └── class-pino-monday-sync-rest.php     ruta, oblik grešaka, jedan red u logu po pozivu
@@ -198,16 +204,13 @@ Odluke donesene kod pisanja plugina:
 
 ## 10. Lokalno testiranje
 
-Potpisani poziv s računala (tajna kao u lokalnom `docker-compose.yml`):
+Poziv s računala (lokalni testni token; u `docker-compose.yml` je njegov hash):
 
 ```bash
 BODY='{"monday_item_id":"123","email":"ana@example.com","first_name":"Ana","last_name":"Test","level":"plus","expiration":"2027-02-28 23:59:59","pin":"5123"}'
-TS=$(date +%s)
-SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "lokalna-testna-tajna" | sed 's/^.* //')
 curl -s -X POST http://localhost:8080/wp-json/pino/v1/membership \
   -H "Content-Type: application/json" \
-  -H "X-Pino-Timestamp: $TS" \
-  -H "X-Pino-Signature: $SIG" \
+  -H "X-Pino-Token: $PINO_TOKEN" \
   -d "$BODY"
 ```
 
@@ -221,9 +224,10 @@ Slučajevi za testiranje (prate checklistu F). `tests/run-tests.sh` pokriva ove 
 6. `wp_user_id` + novi email → `updated`, `user_email` promijenjen, `user_login` isti.
 7. `wp_user_id` + email drugog korisnika → `409 email_conflict` s ispravnim `conflicting_wp_user_id`, ništa nije upisano.
 8. `wp_user_id` + novi PIN i druga razina (promjena razine) → `updated`, novi PIN note, isti korisnik.
-9. Krivi potpis, stari timestamp, nedostaju headeri → 401.
+9. Krivi token → `401 invalid_token`; nema headera ili je prazan → `401 missing_token`.
 10. `level: gold`, neispravan email, `expiration` u prošlosti → 400 / 422.
 11. `dry_run: true` za novog i za postojećeg člana → ispravan `action`, ništa nije upisano.
 12. Postojeći član, bez `level`, kasniji `expiration` → `updated`, razina ista, novi istek.
 13. Novi član bez `level` → `422 level_required`, ništa nije upisano (ni korisnik).
 14. Novi član s `first_name` → `display_name` = `first_name`; postojeći član s promijenjenim `first_name` → `updated`, `display_name` promijenjen.
+15. Stranica s postavkama: upis tokena sprema samo hash (token se ne može pročitati iz baze ni sa stranice); poziv s tim tokenom prolazi. Leveli izabrani na stranici rade kao konstante. Konstanta ima prednost pred opcijom. Spremanje bez noncea ili bez `manage_options` se odbija.

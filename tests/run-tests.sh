@@ -5,6 +5,7 @@
 #
 # Needs: the stack running with pino-monday-sync active, docker compose, curl, openssl, python3.
 # Creates its own users (pino-test-<run>-*@example.com) and removes them again, so it can be run repeatedly.
+# Also deletes the plugin's options (pino_monday_sync_*): locally every setting is a wp-config constant.
 # Prints one PASS/FAIL line per case and a summary; exits non-zero if any case fails.
 
 set -uo pipefail
@@ -13,7 +14,7 @@ cd "$(dirname "$0")/.." || exit 2
 BASE_URL=${BASE_URL:-http://localhost:8080}
 ENDPOINT="$BASE_URL/wp-json/pino/v1/membership"
 MAILPIT=${MAILPIT:-http://localhost:8026}
-SECRET=${PINO_MONDAY_SECRET:-lokalna-testna-tajna}
+TOKEN=${PINO_TOKEN:-lokalni-testni-token-pino-monday-sync} # its SHA-256 is PINO_MONDAY_TOKEN_HASH in docker-compose.yml
 
 RUN=$(date +%s)
 A="pino-test-$RUN-a@example.com"   # main member
@@ -24,6 +25,10 @@ D="pino-test-$RUN-d@example.com"   # rejected requests (cases 10, 13, 16, 17)
 E="pino-test-$RUN-e@example.com"   # real login (case 20)
 F="pino-test-$RUN-f@example.com"   # concurrent calls (case 21)
 G="pino-test-$RUN-g@example.com"   # display_name (case 14)
+H="pino-test-$RUN-h@example.com"   # settings from the options (case 15)
+I="pino-test-$RUN-i@example.com"   # constants win over the options (case 15)
+ADM="pino-test-$RUN-admin@example.com" # administrator (case 15)
+SUB="pino-test-$RUN-sub@example.com"   # subscriber (case 15)
 
 E1='2027-02-28 23:59:59'
 E2='2027-08-31 23:59:59'
@@ -37,6 +42,7 @@ RESP='null'
 STATUS=''
 S='null'
 T='null'
+PAGE_FILE='' # HTML page for checks (as p), when set
 
 # --- helpers -------------------------------------------------------------------------------------
 
@@ -45,28 +51,34 @@ wp_helper() {
 	docker compose run --rm -T wpcli wp eval-file - "$@" <tests/wp-helper.php 2>/dev/null | tail -n 1
 }
 
-# sign TIMESTAMP BODY: signature exactly as in the spec example.
-sign() {
-	printf '%s.%s' "$1" "$2" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/^.* //'
+# wp_helper_cfg EXTRA COMMAND [ARGS...]: like wp_helper, but in a wpcli process whose wp-config extra is EXTRA
+# instead of the one in docker-compose.yml (e.g. without the PINO_* constants).
+wp_helper_cfg() {
+	local extra=$1
+	shift
+	docker compose run --rm -T -e WORDPRESS_CONFIG_EXTRA="$extra" wpcli wp eval-file - "$@" <tests/wp-helper.php 2>/dev/null | tail -n 1
 }
 
-# call BODY [MODE]: POSTs BODY, sets STATUS and RESP.
-# MODE: ok (default), badsig, past (-302 s), future (+302 s), noheaders, only_ts.
+# The wp-config extra of docker-compose.yml without the PINO_* constants.
+EXTRA_BASE="define('WP_DEBUG_LOG', true); define('WP_DEBUG_DISPLAY', false); define('WP_ENVIRONMENT_TYPE', 'local');"
+
+# sha256 STRING: lowercase hex SHA-256.
+sha256() {
+	printf '%s' "$1" | openssl dgst -sha256 | sed 's/^.* //'
+}
+
+TOKEN_HASH=$(sha256 "$TOKEN")
+
+# call BODY [MODE] [TOKEN]: POSTs BODY, sets STATUS and RESP.
+# MODE: ok (default; X-Pino-Token is TOKEN, default $TOKEN), notoken (no header), emptytoken (empty header).
 call() {
-	local body=$1 mode=${2:-ok} ts sig out
-	ts=$(date +%s)
-	case $mode in
-		past) ts=$((ts - 302)) ;;
-		future) ts=$((ts + 302)) ;;
-	esac
-	sig=$(sign "$ts" "$body")
-	[ "$mode" = badsig ] && sig=$(sign "$ts" "$body ")
+	local body=$1 mode=${2:-ok} token=${3:-$TOKEN} out
 
 	local -a headers=(-H 'Content-Type: application/json')
 	case $mode in
-		noheaders) ;;
-		only_ts) headers+=(-H "X-Pino-Timestamp: $ts") ;;
-		*) headers+=(-H "X-Pino-Timestamp: $ts" -H "X-Pino-Signature: $sig") ;;
+		notoken) ;;
+		emptytoken) headers+=(-H 'X-Pino-Token;') ;;
+		*) headers+=(-H "X-Pino-Token: $token") ;;
 	esac
 
 	out=$(curl -s -w '\n%{http_code}' -X POST "$ENDPOINT" "${headers[@]}" --data-binary "$body")
@@ -87,9 +99,9 @@ member_body() {
 		"$1" "$uid_part" "$2" "$first_part" "$level_part" "$4" "$5" "${7:-}"
 }
 
-# py EXPR: evaluates a Python expression with r = $RESP, s = $S, t = $T (parsed JSON).
+# py EXPR: evaluates a Python expression with r = $RESP, s = $S, t = $T (parsed JSON), p = text of $PAGE_FILE.
 py() {
-	python3 - "$1" "$RESP" "$S" "$T" <<'PY'
+	python3 - "$1" "$RESP" "$S" "$T" "$PAGE_FILE" <<'PY'
 import json, re, sys
 
 def load(raw):
@@ -103,7 +115,20 @@ def only(state):
     ms = [m for m in state["memberships"] if str(m["disabled"]) == "0"]
     return ms[0] if len(ms) == 1 and len(state["memberships"]) == 1 else None
 
-env = {"r": load(sys.argv[2]), "s": load(sys.argv[3]), "t": load(sys.argv[4]), "only": only, "re": re}
+def chosen(html, field):
+    """Selected option values of the settings page's level select for FIELD, or None if it is not there."""
+    m = re.search(r'<select id="pino-monday-sync-' + field + r'"[^>]*>(.*?)</select>', html or "", re.S)
+    return re.findall(r'<option value="(\d*)"[^>]*\bselected\b', m.group(1)) if m else None
+
+def page(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+env = {"r": load(sys.argv[2]), "s": load(sys.argv[3]), "t": load(sys.argv[4]), "p": page(sys.argv[5]) if sys.argv[5] else "",
+       "only": only, "chosen": chosen, "re": re}
 try:
     ok = bool(eval("(" + sys.argv[1] + ")", env))  # parentheses allow multi-line expressions
 except Exception:
@@ -143,6 +168,15 @@ same_state() {
 	[ "$1" = "$2" ] || ERRS+=("state changed: before $(short "$1") after $(short "$2")")
 }
 
+# same_settings BEFORE AFTER: records a failure unless both settings-get snapshots are real and equal.
+same_settings() {
+	case $1 in
+		'{"options":{"pino_monday_sync_'*) ;;
+		*) ERRS+=("no settings snapshot (wp-cli failed or no options?): $(short "$1")") ;;
+	esac
+	[ "$1" = "$2" ] || ERRS+=("options changed: before $(short "$1") after $(short "$2")")
+}
+
 case_end() {
 	if [ ${#ERRS[@]} -eq 0 ]; then
 		PASS=$((PASS + 1))
@@ -153,6 +187,36 @@ case_end() {
 		for e in "${ERRS[@]:1}"; do msg+=" | $e"; done
 		printf 'FAIL  %s\n      %s\n' "$CASE" "$msg"
 	fi
+}
+
+# login EMAIL PASSWORD JAR: logs in through wp-login.php and keeps the cookies in JAR; non-zero on failure.
+login() {
+	local headers
+	headers=$(curl -s -o /dev/null -D - -c "$3" \
+		-b 'wordpress_test_cookie=WP%20Cookie%20check' \
+		--data-urlencode "log=$1" --data-urlencode "pwd=$2" \
+		--data-urlencode 'wp-submit=Log In' --data-urlencode 'testcookie=1' \
+		--data-urlencode "redirect_to=$BASE_URL/wp-admin/" \
+		"$BASE_URL/wp-login.php")
+	grep -qi '^set-cookie: wordpress_logged_in' <<<"$headers"
+}
+
+# get_page JAR PATH: GETs a wp-admin page as JAR's user into $PAGE_FILE, sets STATUS and RESP (start of the page).
+get_page() {
+	STATUS=$(curl -s -b "$1" -o "$PAGE_FILE" -w '%{http_code}' "$BASE_URL/wp-admin/$2")
+	RESP=$(head -c 300 "$PAGE_FILE")
+}
+
+# settings_post JAR [CURL_ARGS...]: POSTs the settings form to admin-post.php as JAR's user, with the given
+# fields (--data-urlencode name=value). Body to $PAGE_FILE; sets STATUS, LOCATION and RESP (start of the body).
+settings_post() {
+	local jar=$1 out
+	shift
+	out=$(curl -s -b "$jar" -o "$PAGE_FILE" -w '%{http_code} %{redirect_url}' \
+		--data-urlencode 'action=pino_monday_sync_save' "$@" "$BASE_URL/wp-admin/admin-post.php")
+	STATUS=${out%% *}
+	LOCATION=${out#* }
+	RESP=$(head -c 300 "$PAGE_FILE")
 }
 
 # mail_ids: JSON list of the IDs of all messages in Mailpit.
@@ -349,25 +413,29 @@ check "state: $(short "$S")" \
 no_mail "$M0" "$A2"
 case_end
 
-# --- 9. signature --------------------------------------------------------------------------------------
+# --- 9. token ------------------------------------------------------------------------------------------
 
 S_BEFORE=$S
 BODY9=$(member_body 9003 "$A2" plus "$E3" 1234 "$UID_A")
 for spec in \
-	"9a  wrong signature -> 401 invalid_signature|badsig|invalid_signature" \
-	"9b  timestamp 302 s old -> 401 stale_timestamp|past|stale_timestamp" \
-	"9c  timestamp 302 s ahead -> 401 stale_timestamp|future|stale_timestamp" \
-	"9d  no signature headers -> 401 missing_signature|noheaders|missing_signature" \
-	"9e  only the timestamp header -> 401 missing_signature|only_ts|missing_signature"; do
+	"9a  wrong token -> 401 invalid_token|ok|invalid_token" \
+	"9b  no X-Pino-Token header -> 401 missing_token|notoken|missing_token" \
+	"9c  empty X-Pino-Token header -> 401 missing_token|emptytoken|missing_token"; do
 	IFS='|' read -r name mode want <<<"$spec"
 	case_begin "$name"
-	call "$BODY9" "$mode"
+	call "$BODY9" "$mode" "$(openssl rand -hex 32)"
 	status_is 401
 	check "body: $(short "$RESP")" "r['code'] == '$want' and set(r) == {'code', 'message'}"
 	case_end
 done
 
-case_begin "9f  the rejected calls wrote nothing"
+case_begin "9d  no token and invalid JSON -> 401 missing_token (token is checked first)"
+call '{"monday_item_id":"9012",' notoken
+status_is 401
+check "body: $(short "$RESP")" "r['code'] == 'missing_token'"
+case_end
+
+case_begin "9e  the rejected calls wrote nothing"
 S=$(wp_helper state "$UID_A")
 same_state "$S_BEFORE" "$S"
 case_end
@@ -395,6 +463,12 @@ case_end
 case_begin "10d the rejected calls created no user"
 S=$(wp_helper state "$D")
 check "user exists: $(short "$S")" "s[0]['user'] is None"
+case_end
+
+case_begin "10e invalid JSON with a valid token -> 400 invalid_body"
+call '{"monday_item_id":"9012",'
+status_is 400
+check "body: $(short "$RESP")" "r == {'code': 'invalid_body', 'message': 'Request body must be a JSON object.'}"
 case_end
 
 # --- 11. dry run ---------------------------------------------------------------------------------------
@@ -533,19 +607,142 @@ same_state "$S_BEFORE" "$S"
 check "display_name: $(short "$S")" "s[0]['user']['display_name'] == 'Vrtić Sunce Zagreb'"
 case_end
 
-# --- extras --------------------------------------------------------------------------------------------
+# --- 15. settings page ---------------------------------------------------------------------------------
+# Locally every setting is a constant, so the options are tested in wpcli processes whose wp-config has no
+# PINO_* constants (wp_helper_cfg with EXTRA_BASE), like case 23; the web, which has the constants, shows
+# that they win. The page itself is fetched and posted over HTTP as a logged-in admin and subscriber.
 
-case_begin "15a signed invalid JSON -> 400 invalid_body"
-call '{"monday_item_id":"9012",'
-status_is 400
-check "body: $(short "$RESP")" "r == {'code': 'invalid_body', 'message': 'Request body must be a JSON object.'}"
+wp_helper settings-reset >/dev/null
+TOKEN15=$(openssl rand -hex 32)
+HASH15=$(sha256 "$TOKEN15")
+ADM_ID=$(jget "$(wp_helper make-user "$ADM" administrator)" "d['id']")
+SUB_ID=$(jget "$(wp_helper make-user "$SUB" subscriber)" "d['id']")
+wp_helper set-pass "$ADM_ID" 'Pino-Test-Admin-9' >/dev/null
+wp_helper set-pass "$SUB_ID" 'Pino-Test-Sub-9' >/dev/null
+JARS=$(mktemp -d)
+PAGE_FILE=$JARS/page.html
+
+case_begin "15a admin saves token + levels (valid nonce, no constants) -> only the token's SHA-256 stored, autoload off; page shows status only"
+T=$(wp_helper_cfg "$EXTRA_BASE" settings-save "$ADM_ID" valid \
+	"{\"token\":\"$TOKEN15\",\"level_standard\":\"3\",\"level_plus\":\"1\",\"level_premium\":\"2\"}")
+check "save: $(short "$T")" "t == {'result': True}"
+S=$(wp_helper settings-get "$TOKEN15")
+check "token found in wp_options: $(short "$S")" "s['contains'] == 0"
+check "options: $(short "$S")" \
+	"{k: v['value'] for k, v in s['options'].items() if k != 'pino_monday_sync_token_changed'}
+	 == {'pino_monday_sync_token_hash': '$HASH15', 'pino_monday_sync_level_standard': '3',
+	     'pino_monday_sync_level_plus': '1', 'pino_monday_sync_level_premium': '2'}
+	 and abs(int(s['options']['pino_monday_sync_token_changed']['value']) - $(date +%s)) < 600"
+check "autoload: $(short "$S")" "len(s['options']) == 5 and all(v['autoload'] in ('off', 'no') for v in s['options'].values())"
+T=$(wp_helper_cfg "$EXTRA_BASE" settings-page "$ADM_ID")
+check "page: $(short "$T")" \
+	"'Token je postavljen. Zadnja promjena:' in t['html'] and 'postavljeno u wp-config' not in t['html']
+	 and '$TOKEN15' not in t['html'] and '$HASH15' not in t['html']
+	 and re.search(r'<input type=\"password\" id=\"pino-monday-sync-token\" name=\"token\"[^>]* value=\"\"', t['html'])
+	 and [chosen(t['html'], f) for f in ('level_standard', 'level_plus', 'level_premium')] == [['3'], ['1'], ['2']]"
+SNAP15=$(wp_helper settings-get)
 case_end
 
-case_begin "15b unsigned invalid JSON -> 401 missing_signature (signature is checked first)"
-call '{"monday_item_id":"9012",' noheaders
+case_begin "15b no constants: call with the saved token passes and uses the levels from the options (plus -> level 1)"
+BODY15=$(member_body 9030 "$H" plus "$E1" 9753)
+RESP=$(wp_helper_cfg "$EXTRA_BASE" rest-call "$BODY15" "$TOKEN15")
+CALLS=$((CALLS + 1))
+check "response: $(short "$RESP")" "r['status'] == 200 and r['data']['action'] == 'created'"
+S=$(wp_helper state "$H")
+check "membership: $(short "$S")" "only(s[0])['object_id'] == '1' and only(s[0])['status'] == 'active'"
+RESP=$(wp_helper_cfg "$EXTRA_BASE" rest-call "$BODY15" "$TOKEN")
+CALLS=$((CALLS + 1))
+check "other token: $(short "$RESP")" "r == {'status': 401, 'data': {'code': 'invalid_token', 'message': 'Token does not match.'}}"
+case_end
+
+case_begin "15c token under 32 characters or unknown level -> rejected, nothing saved; empty token keeps the hash"
+T=$(wp_helper_cfg "$EXTRA_BASE" settings-save "$ADM_ID" valid "{\"token\":\"$(openssl rand -hex 16 | cut -c 1-31)\",\"level_premium\":\"3\"}")
+check "short token: $(short "$T")" "t == {'result': 'token_too_short'}"
+T=$(wp_helper_cfg "$EXTRA_BASE" settings-save "$ADM_ID" valid "{\"token\":\"$(openssl rand -hex 32)\",\"level_plus\":\"999999\"}")
+check "unknown level: $(short "$T")" "t == {'result': 'unknown_level'}"
+S=$(wp_helper settings-get)
+same_settings "$SNAP15" "$S"
+T=$(wp_helper_cfg "$EXTRA_BASE" settings-save "$ADM_ID" valid "{\"token\":\"\",\"level_standard\":\"3\",\"level_plus\":\"1\",\"level_premium\":\"3\"}")
+check "empty token: $(short "$T")" "t == {'result': True}"
+S=$(wp_helper settings-get)
+T=$SNAP15
+check "after empty token: $(short "$S")" \
+	"s['options']['pino_monday_sync_token_hash'] == t['options']['pino_monday_sync_token_hash']
+	 and s['options']['pino_monday_sync_token_changed'] == t['options']['pino_monday_sync_token_changed']
+	 and s['options']['pino_monday_sync_level_premium']['value'] == '3'"
+case_end
+
+case_begin "15d constants win over the options: on the web the saved token -> 401, plus -> level 2; one constant overrides only its setting"
+BODY15I=$(member_body 9031 "$I" plus "$E1" 8531)
+call "$BODY15I" ok "$TOKEN15"
 status_is 401
-check "body: $(short "$RESP")" "r['code'] == 'missing_signature'"
+check "saved token on the web: $(short "$RESP")" "r == {'code': 'invalid_token', 'message': 'Token does not match.'}"
+call "$BODY15I"
+status_is 200
+check "local token: $(short "$RESP")" "r['action'] == 'created'"
+S=$(wp_helper state "$I")
+check "membership: $(short "$S")" "only(s[0])['object_id'] == '2'"
+BODY15D=$(member_body 9030 "$H" plus "$E1" 9753 '' ',"dry_run":true')
+RESP=$(wp_helper_cfg "$EXTRA_BASE" rest-call "$BODY15D" "$TOKEN15")
+CALLS=$((CALLS + 1))
+check "options only, plus member at level 1: $(short "$RESP")" "r['status'] == 200 and r['data']['action'] == 'unchanged'"
+RESP=$(wp_helper_cfg "$EXTRA_BASE define('PINO_LEVEL_PLUS', 2);" rest-call "$BODY15D" "$TOKEN15")
+CALLS=$((CALLS + 1))
+check "PINO_LEVEL_PLUS=2 beside the options: $(short "$RESP")" \
+	"r['status'] == 200 and r['data']['action'] == 'updated' and r['data']['changes'] == ['membership']"
 case_end
+
+case_begin "15e settings page over HTTP as admin (constants on the web) -> all fields read-only, no token or hash; posted token ignored"
+login "$ADM" 'Pino-Test-Admin-9' "$JARS/admin" || ERRS+=("admin login failed")
+get_page "$JARS/admin" 'options-general.php?page=pino-monday-sync'
+status_is 200
+check "read-only fields: $(short "$RESP")" \
+	"p.count('postavljeno u wp-config') == 4 and 'name=\"token\"' not in p and 'name=\"level_' not in p
+	 and len(re.findall(r'<select id=\"pino-monday-sync-level_\w+\" disabled>', p)) == 3
+	 and re.search(r'<input type=\"password\" id=\"pino-monday-sync-token\" class=\"regular-text\" value=\"\" disabled>', p)
+	 and [chosen(p, f) for f in ('level_standard', 'level_plus', 'level_premium')] == [['1'], ['2'], ['3']]"
+check "token or hash on the page" "not any(x in p for x in ('$TOKEN', '$TOKEN_HASH', '$TOKEN15', '$HASH15'))"
+NONCE=$(sed -n 's/.*name="_wpnonce" value="\([0-9a-f]*\)".*/\1/p' "$PAGE_FILE" | head -n 1)
+[ -n "$NONCE" ] || ERRS+=("no nonce on the page")
+S_BEFORE=$(wp_helper settings-get)
+settings_post "$JARS/admin" --data-urlencode "_wpnonce=$NONCE" --data-urlencode "token=$(openssl rand -hex 32)" \
+	--data-urlencode 'level_plus=3'
+status_is 302
+[[ $LOCATION == *'page=pino-monday-sync'*'pino-status=saved'* ]] || ERRS+=("redirect: $LOCATION")
+S=$(wp_helper settings-get)
+same_settings "$S_BEFORE" "$S"
+case_end
+
+case_begin "15f save without a valid nonce or without manage_options -> rejected (403), nothing saved"
+S_BEFORE=$(wp_helper settings-get)
+settings_post "$JARS/admin" --data-urlencode "token=$(openssl rand -hex 32)"
+status_is 403
+check "admin, no nonce: $(short "$RESP")" "'Sigurnosna provjera nije uspjela' in p"
+settings_post "$JARS/admin" --data-urlencode '_wpnonce=0123456789' --data-urlencode "token=$(openssl rand -hex 32)"
+status_is 403
+check "admin, wrong nonce: $(short "$RESP")" "'Sigurnosna provjera nije uspjela' in p"
+login "$SUB" 'Pino-Test-Sub-9' "$JARS/sub" || ERRS+=("subscriber login failed")
+get_page "$JARS/sub" 'options-general.php?page=pino-monday-sync'
+status_is 403
+settings_post "$JARS/sub" --data-urlencode "token=$(openssl rand -hex 32)" --data-urlencode 'level_plus=3'
+status_is 403
+check "subscriber: $(short "$RESP")" "'Nemate ovlasti' in p"
+# Without the constants, so a write that got through would really land in the options:
+T=$(wp_helper_cfg "$EXTRA_BASE" settings-save "$SUB_ID" valid "{\"token\":\"$(openssl rand -hex 32)\",\"level_plus\":\"2\"}")
+check "subscriber with a valid nonce: $(short "$T")" "t == {'result': 'forbidden'}"
+T=$(wp_helper_cfg "$EXTRA_BASE" settings-save "$ADM_ID" none "{\"token\":\"$(openssl rand -hex 32)\",\"level_plus\":\"2\"}")
+check "admin, no nonce (wp-cli): $(short "$T")" "t == {'result': 'invalid_nonce'}"
+T=$(wp_helper_cfg "$EXTRA_BASE" settings-save "$ADM_ID" bad "{\"token\":\"$(openssl rand -hex 32)\",\"level_plus\":\"2\"}")
+check "admin, wrong nonce (wp-cli): $(short "$T")" "t == {'result': 'invalid_nonce'}"
+S=$(wp_helper settings-get)
+same_settings "$S_BEFORE" "$S"
+case_end
+
+wp_helper settings-reset >/dev/null
+rm -rf "$JARS"
+PAGE_FILE=''
+
+# --- extras --------------------------------------------------------------------------------------------
 
 case_begin "16  unknown wp_user_id -> 422 wp_user_not_found"
 call "$(member_body 9013 "$D" plus "$E1" 1234 999999999)"
@@ -604,12 +801,8 @@ case_begin "21  two identical new-member calls at the same time -> one user, one
 BODY18=$(member_body 9018 "$F" plus "$E1" 3579)
 TMP=$(mktemp -d)
 for i in 1 2; do
-	(
-		ts=$(date +%s)
-		sig=$(sign "$ts" "$BODY18")
-		curl -s -w '\n%{http_code}' -X POST "$ENDPOINT" -H 'Content-Type: application/json' \
-			-H "X-Pino-Timestamp: $ts" -H "X-Pino-Signature: $sig" --data-binary "$BODY18" >"$TMP/$i"
-	) &
+	curl -s -w '\n%{http_code}' -X POST "$ENDPOINT" -H 'Content-Type: application/json' \
+		-H "X-Pino-Token: $TOKEN" --data-binary "$BODY18" >"$TMP/$i" &
 done
 wait
 CALLS=$((CALLS + 2))
@@ -624,22 +817,23 @@ S=$(wp_helper state "$F")
 check "state: $(short "$S")" "only(s[0]) is not None and s[0]['customer']['notes'].count('PIN: 3579') == 1"
 case_end
 
-case_begin "22  one log line per call, without e-mail, PIN, secret or signature"
+case_begin "22  one log line per call, without e-mail, PIN, token or its hash"
 T=$(wp_helper log-since "$LOG_START")
 check "expected $CALLS lines, got: $(short "$T")" "len(t) == $CALLS"
 check "line format: $(short "$T")" \
 	"all(re.fullmatch(r'\[[^\]]+\] \[pino-monday-sync\] monday_item_id=(\d+|-) (action|code)=[a-z_]+ wp_user_id=(\d+|-)( detail=[A-Za-z0-9_:.,\\\\-]+)?', l) for l in t)"
-check "personal data or secret in log: $(short "$T")" \
-	"not any('@' in l or 'lokalna' in l or re.search(r'[0-9a-f]{64}', l) or re.search(r'(?<!\d)(5123|6789|1234|1111|7777|2468|4321|3579|8642)(?!\d)', l) for l in t)"
+check "personal data or token in log: $(short "$T")" \
+	"not any('@' in l or '$TOKEN' in l or '$TOKEN15' in l or re.search(r'[0-9a-fA-F]{64}', l)
+	         or re.search(r'(?<!\d)(5123|6789|1234|1111|7777|2468|4321|3579|8642|9753|8531)(?!\d)', l) for l in t)"
 case_end
 
 # The last two cases run the route inside a wpcli process (rest_do_request), so the configuration or the
 # active plugins can differ for that one process without touching the site.
 
-case_begin "23  unknown and missing level constants -> 500 not_configured, log names them (never the secret)"
+case_begin "23  unknown and missing level constants -> 500 not_configured, log names them (never the token hash)"
 N=$(jget "$(wp_helper log-count)" "d['count']")
-EXTRA="define('WP_DEBUG_LOG', true); define('WP_DEBUG_DISPLAY', false); define('WP_ENVIRONMENT_TYPE', 'local');"
-EXTRA+=" define('PINO_MONDAY_SECRET', '$SECRET'); define('PINO_LEVEL_STANDARD', 1); define('PINO_LEVEL_PLUS', 99);"
+EXTRA="$EXTRA_BASE"
+EXTRA+=" define('PINO_MONDAY_TOKEN_HASH', '$TOKEN_HASH'); define('PINO_LEVEL_STANDARD', 1); define('PINO_LEVEL_PLUS', 99);"
 RESP=$(docker compose run --rm -T -e WORDPRESS_CONFIG_EXTRA="$EXTRA" wpcli wp eval-file - rest-call \
 	"$(member_body 9020 "$D" plus "$E1" 1234)" <tests/wp-helper.php 2>/dev/null | tail -n 1)
 check "response: $(short "$RESP")" \
@@ -647,7 +841,7 @@ check "response: $(short "$RESP")" \
 T=$(wp_helper log-since "$N")
 check "log: $(short "$T")" \
 	"len(t) == 1 and t[0].endswith('code=not_configured wp_user_id=- detail=no_such_level:PINO_LEVEL_PLUS,missing:PINO_LEVEL_PREMIUM')
-	 and '$SECRET' not in t[0]"
+	 and '$TOKEN_HASH' not in t[0]"
 case_end
 
 case_begin "24  Restrict not active -> route not registered, one warning in the log"

@@ -1,6 +1,6 @@
 <?php
 /**
- * Request signature check (spec section 4.1).
+ * Token check (spec section 4.1).
  *
  * @package Pino_Monday_Sync
  */
@@ -8,40 +8,33 @@
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Verifies X-Pino-Timestamp and X-Pino-Signature against the raw request body.
+ * Verifies the X-Pino-Token header against the stored SHA-256 hash of the token.
  */
 final class Pino_Monday_Sync_Auth {
 
 	/**
-	 * Largest accepted difference between the request timestamp and now, in seconds.
+	 * Request header carrying the token.
 	 */
-	public const MAX_SKEW = 300;
+	public const HEADER = 'X-Pino-Token';
 
 	/**
-	 * Checks the headers in the order of spec 4.1.
+	 * Checks the token in the order of spec 4.1.
 	 *
-	 * The signature is lowercase hex HMAC-SHA256 of "{timestamp}.{raw_body}", where raw_body is the
-	 * exact request body as received, not re-encoded JSON.
+	 * The token itself is never stored, logged or returned; only its hash is compared.
 	 *
-	 * @param WP_REST_Request $request Incoming request.
-	 * @param string          $secret  Shared secret.
-	 * @return true|WP_Error 401 `missing_signature`, `stale_timestamp` or `invalid_signature`.
+	 * @param WP_REST_Request $request    Incoming request.
+	 * @param string          $token_hash Stored lowercase hex SHA-256 of the token.
+	 * @return true|WP_Error 401 `missing_token` or `invalid_token`.
 	 */
-	public static function verify( WP_REST_Request $request, string $secret ): true|WP_Error {
-		$timestamp = (string) $request->get_header( 'X-Pino-Timestamp' );
-		$signature = (string) $request->get_header( 'X-Pino-Signature' );
+	public static function verify( WP_REST_Request $request, string $token_hash ): true|WP_Error {
+		$token = (string) $request->get_header( self::HEADER );
 
-		if ( '' === $timestamp || '' === $signature ) {
-			return pino_monday_sync_error( 'missing_signature', 'Signature headers are missing.', 401 );
+		if ( '' === $token ) {
+			return pino_monday_sync_error( 'missing_token', 'Token header is missing.', 401 );
 		}
 
-		if ( ! ctype_digit( $timestamp ) || abs( time() - (int) $timestamp ) > self::MAX_SKEW ) {
-			return pino_monday_sync_error( 'stale_timestamp', 'Timestamp is outside the allowed window.', 401 );
-		}
-
-		$expected = hash_hmac( 'sha256', $timestamp . '.' . $request->get_body(), $secret );
-		if ( ! hash_equals( $expected, $signature ) ) {
-			return pino_monday_sync_error( 'invalid_signature', 'Signature does not match.', 401 );
+		if ( ! hash_equals( $token_hash, hash( 'sha256', $token ) ) ) {
+			return pino_monday_sync_error( 'invalid_token', 'Token does not match.', 401 );
 		}
 
 		return true;

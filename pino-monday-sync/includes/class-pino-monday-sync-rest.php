@@ -71,7 +71,7 @@ final class Pino_Monday_Sync_Rest {
 	}
 
 	/**
-	 * Permission callback: configuration first (500 `not_configured`), then the signature (401).
+	 * Permission callback: configuration first (500 `not_configured`), then the token (401).
 	 *
 	 * @param WP_REST_Request $request Incoming request.
 	 * @return true|WP_Error
@@ -84,13 +84,13 @@ final class Pino_Monday_Sync_Rest {
 
 		$this->config = $config;
 
-		return Pino_Monday_Sync_Auth::verify( $request, $config->secret() );
+		return Pino_Monday_Sync_Auth::verify( $request, $config->token_hash() );
 	}
 
 	/**
 	 * Route callback.
 	 *
-	 * @param WP_REST_Request $request Incoming, signed request.
+	 * @param WP_REST_Request $request Incoming, authenticated request.
 	 * @return WP_REST_Response|WP_Error
 	 */
 	public function handle( WP_REST_Request $request ): WP_REST_Response|WP_Error {
@@ -131,8 +131,8 @@ final class Pino_Monday_Sync_Rest {
 	 * Runs before the permission check for every matched route.
 	 *
 	 * For this route it resets the log state, and drops WordPress's own `rest_invalid_json` error: that
-	 * error would otherwise skip the signature check and answer with a code the spec doesn't know.
-	 * The callback then reports the body as `400 invalid_body` after the signature has been checked.
+	 * error would otherwise skip the token check and answer with a code the spec doesn't know.
+	 * The callback then reports the body as `400 invalid_body` after the token has been checked.
 	 *
 	 * @param mixed $response Response so far: null, or an error found while parsing the request.
 	 * @param mixed $handler  Matched route handler.
@@ -223,7 +223,7 @@ final class Pino_Monday_Sync_Rest {
 	/**
 	 * Writes the call's log line (spec 7): monday_item_id, action or error code, wp_user_id.
 	 *
-	 * Never the secret, signature, PIN or e-mail. `detail=` carries internal codes only.
+	 * Never the token, its hash, the PIN or e-mail. `detail=` carries internal codes only.
 	 *
 	 * @param string $outcome `action=...` or `code=...`.
 	 * @return void

@@ -5,14 +5,22 @@
  *   docker compose run --rm -T wpcli wp eval-file - <command> [args...] < tests/wp-helper.php
  *
  * Commands:
- *   cleanup                remove every pino-test-* user with their customer and membership rows
+ *   cleanup                remove every pino-test-* user with their customer and membership rows, and the
+ *                          plugin's options (locally all settings are constants, so the options are test data)
  *   state <id|email>...    JSON list of snapshots (user, customer, memberships), read straight from the DB
  *   expire <user_id>       membership: status expired, expiration yesterday 23:59:59 (no hooks, no mail)
  *   stale <user_id>        membership: status active, expiration an hour ago (no hooks, no mail)
  *   login-mark <user_id>   customer: last_login = now (as if the member had logged in)
  *   set-pass <user_id> <p> set a known password (no mail)
- *   make-user <email>      plain WP user without a customer
- *   rest-call <body>       POST the body to the route via rest_do_request() (unsigned), print status + data
+ *   make-user <email> [r]  plain WP user without a customer, role r (default: the site's default role)
+ *   rest-call <body> [tok] POST the body to the route via rest_do_request(), with X-Pino-Token tok if given
+ *   settings-reset         delete the plugin's options
+ *   settings-get [needle]  the plugin's options (value, autoload) straight from the DB; with needle, also the
+ *                          number of wp_options rows whose name or value contains it
+ *   settings-save <user_id> <valid|bad|none> <json>
+ *                          as that user, call the settings page's save handler with the JSON fields and a
+ *                          valid nonce, a wrong one or none; prints the result (true or the error code)
+ *   settings-page <user_id> the settings page's HTML as rendered for that user
  *   log-count              number of lines in wp-content/debug.log
  *   log-since <n>          [pino-monday-sync] lines after line n of debug.log
  *
@@ -111,6 +119,9 @@ switch ( $pino_command ) {
 			// Restrict's delete_user hook removes the customer row.
 			wp_delete_user( (int) $pino_id );
 		}
+		foreach ( Pino_Monday_Sync_Config::OPTIONS as $pino_option ) {
+			delete_option( $pino_option );
+		}
 		$pino_out = array( 'deleted' => count( $pino_ids ) );
 		break;
 
@@ -158,6 +169,7 @@ switch ( $pino_command ) {
 				'user_login' => $pino_args[0],
 				'user_email' => $pino_args[0],
 				'user_pass'  => wp_generate_password( 24 ),
+				'role'       => $pino_args[1] ?? get_option( 'default_role' ),
 			)
 		);
 		$pino_out = is_wp_error( $pino_id ) ? array( 'error' => $pino_id->get_error_code() ) : array( 'id' => $pino_id );
@@ -168,11 +180,63 @@ switch ( $pino_command ) {
 		$pino_request = new WP_REST_Request( 'POST', '/pino/v1/membership' );
 		$pino_request->set_header( 'Content-Type', 'application/json' );
 		$pino_request->set_body( $pino_args[0] ?? '{}' );
+		if ( isset( $pino_args[1] ) ) {
+			$pino_request->set_header( 'X-Pino-Token', $pino_args[1] );
+		}
 		$pino_response = rest_do_request( $pino_request );
 		$pino_out      = array(
 			'status' => $pino_response->get_status(),
 			'data'   => $pino_response->get_data(),
 		);
+		break;
+
+	case 'settings-reset':
+		foreach ( Pino_Monday_Sync_Config::OPTIONS as $pino_option ) {
+			delete_option( $pino_option );
+		}
+		$pino_out = array( 'ok' => true );
+		break;
+
+	case 'settings-get':
+		$pino_rows    = $wpdb->get_results(
+			$wpdb->prepare( "SELECT option_name, option_value, autoload FROM {$wpdb->options} WHERE option_name LIKE %s ORDER BY option_name", $wpdb->esc_like( 'pino_monday_sync_' ) . '%' ),
+			ARRAY_A
+		);
+		$pino_options = array();
+		foreach ( $pino_rows as $pino_row ) {
+			$pino_options[ $pino_row['option_name'] ] = array(
+				'value'    => $pino_row['option_value'],
+				'autoload' => $pino_row['autoload'],
+			);
+		}
+		$pino_out = array( 'options' => (object) $pino_options );
+		if ( isset( $pino_args[0] ) ) {
+			$pino_like           = '%' . $wpdb->esc_like( $pino_args[0] ) . '%';
+			$pino_out['contains'] = (int) $wpdb->get_var(
+				$wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s OR option_value LIKE %s", $pino_like, $pino_like )
+			);
+		}
+		break;
+
+	case 'settings-save':
+		wp_set_current_user( (int) $pino_args[0] );
+		$pino_input = json_decode( $pino_args[2] ?? '{}', true );
+		$pino_input = is_array( $pino_input ) ? $pino_input : array();
+		if ( 'valid' === ( $pino_args[1] ?? '' ) ) {
+			$pino_input['_wpnonce'] = wp_create_nonce( Pino_Monday_Sync_Settings::ACTION );
+		} elseif ( 'bad' === ( $pino_args[1] ?? '' ) ) {
+			$pino_input['_wpnonce'] = '0123456789';
+		}
+		$pino_result = Pino_Monday_Sync_Settings::save( $pino_input );
+		$pino_out    = array( 'result' => is_wp_error( $pino_result ) ? $pino_result->get_error_code() : $pino_result );
+		break;
+
+	case 'settings-page':
+		require_once ABSPATH . 'wp-admin/includes/template.php'; // submit_button().
+		wp_set_current_user( (int) $pino_args[0] );
+		ob_start();
+		Pino_Monday_Sync_Settings::render();
+		$pino_out = array( 'html' => ob_get_clean() );
 		break;
 
 	case 'log-count':

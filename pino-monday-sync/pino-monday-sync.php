@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name:       Pino monday Sync
- * Description:       Signed REST endpoint (POST /wp-json/pino/v1/membership) through which monday.com creates or updates a member's WordPress user, Kadence Memberships customer and membership.
- * Version:           1.2.0
+ * Description:       Token-protected REST endpoint (POST /wp-json/pino/v1/membership) through which monday.com creates or updates a member's WordPress user, Kadence Memberships customer and membership. Settings → Pino monday sync.
+ * Version:           1.3.0
  * Requires at least: 6.5
  * Requires PHP:      8.2
  * Requires Plugins:  restrict-content
@@ -14,10 +14,11 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'PINO_MONDAY_SYNC_VERSION', '1.2.0' );
+define( 'PINO_MONDAY_SYNC_VERSION', '1.3.0' );
 
 require_once __DIR__ . '/includes/class-pino-monday-sync-config.php';
 require_once __DIR__ . '/includes/class-pino-monday-sync-auth.php';
+require_once __DIR__ . '/includes/class-pino-monday-sync-settings.php';
 require_once __DIR__ . '/includes/class-pino-monday-sync-request.php';
 require_once __DIR__ . '/includes/class-pino-monday-sync-sync.php';
 require_once __DIR__ . '/includes/class-pino-monday-sync-rest.php';
@@ -80,3 +81,5 @@ function pino_monday_sync_rest_init(): void {
 	( new Pino_Monday_Sync_Rest() )->register();
 }
 add_action( 'rest_api_init', 'pino_monday_sync_rest_init' );
+
+Pino_Monday_Sync_Settings::register();
